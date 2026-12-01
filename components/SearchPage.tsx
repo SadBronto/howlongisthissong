@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import SearchBar from './SearchBar';
 import SearchResults from './SearchResults';
-import { parseQuery } from '@/lib/queryParser';
+import { parseQuery, MAX_EXCLUSIONS, type ParsedQuery } from '@/lib/queryParser';
 import type { SearchResult } from '@/lib/types';
 import {
   type Filters, EMPTY_FILTERS, filtersFromParams, buildUrl,
@@ -38,6 +38,14 @@ const EXAMPLES: Example[] = [
 ];
 
 type DurationMode = 'exact' | 'range';
+
+/** True when the query has "-word" exclusions but nothing positive to search for: no
+ *  keyword, wildcard, duration, or advanced filter. Such a search is blocked. */
+function isExclusionOnly(p: ParsedQuery, hasFilters: boolean): boolean {
+  const positive = !!p.keywords || !!p.wildcardToken || hasFilters ||
+    p.exactDuration != null || p.minDuration != null || p.maxDuration != null;
+  return !!p.exclusions?.length && !positive;
+}
 
 const RELEASE_TYPES = ['', 'Album', 'Single', 'EP', 'Broadcast', 'Other'] as const;
 const RELEASE_TYPE_LABELS: Record<string, string> = {
@@ -140,6 +148,10 @@ export default function SearchPage() {
   ) => {
     const hasF = activeCount(f) > 0;
     if (!q.trim() && !hasF) { setResults(null); setError(null); return; }
+
+    // A search that is ONLY "-word" exclusions has nothing to narrow on (it would be "the
+    // whole catalog minus X"), so don't send it. The notice under the search box explains.
+    if (isExclusionOnly(parseQuery(q), hasF)) { setResults(null); setError(null); return; }
 
     abortRef.current?.abort();
     const controller = new AbortController();
@@ -431,6 +443,8 @@ export default function SearchPage() {
   const parsed      = parseQuery(query);
   const isExactTime = parsed.exactDuration != null && !parsed.keywords;
   const numActive   = activeCount(filters);
+  const exclusions  = parsed.exclusions ?? [];
+  const exclOnly    = isExclusionOnly(parsed, hasFilters);
 
   return (
     <div className="min-h-screen bg-white flex flex-col">
@@ -480,6 +494,59 @@ export default function SearchPage() {
             onClear={handleClear}
             loading={loading}
           />
+
+          {/* Exclusion tooltip: pops up only while the box contains "-word" terms. Explains
+              the literal-substring matching, and blocks the exclusions-only case. */}
+          {exclusions.length > 0 && (
+            <div
+              role="status"
+              className={`relative mt-3 rounded-lg border px-3.5 py-2.5 text-xs leading-relaxed ${
+                exclOnly
+                  ? 'border-amber-300 bg-amber-50 text-amber-900'
+                  : 'border-blue-200 bg-blue-50 text-blue-900'
+              }`}
+            >
+              {/* little arrow pointing up at the search box */}
+              <span
+                aria-hidden="true"
+                className={`absolute -top-1.5 left-6 h-3 w-3 rotate-45 border-l border-t ${
+                  exclOnly ? 'border-amber-300 bg-amber-50' : 'border-blue-200 bg-blue-50'
+                }`}
+              />
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="font-semibold">Hiding:</span>
+                {exclusions.map(ex => (
+                  <span key={`${ex.field}:${ex.term}`} className="rounded bg-white/70 border border-current/20 px-1.5 py-0.5 font-mono">
+                    {ex.term}
+                    <span className="font-sans opacity-70">
+                      {' '}({ex.field === 'any' ? 'title or artist' : ex.field})
+                    </span>
+                  </span>
+                ))}
+              </div>
+              {exclOnly ? (
+                <p className="mt-1.5">
+                  <span className="font-semibold">Add something to search for.</span> A search can&rsquo;t be only
+                  exclusions. Add a word, a time, or a filter, like{' '}
+                  <code className="font-mono">love {exclusions[0].field === 'any' ? '-' : `-${exclusions[0].field}:`}{exclusions[0].term}</code>.
+                </p>
+              ) : (
+                <p className="mt-1.5">
+                  Exclusions match <span className="font-semibold">exact letters, not whole words</span>:{' '}
+                  <code className="font-mono">-art</code> also hides &ldquo;Heart&rdquo; and &ldquo;Artist&rdquo;, and{' '}
+                  <code className="font-mono">-love</code> won&rsquo;t hide &ldquo;Loving&rdquo;. Add{' '}
+                  <code className="font-mono">artist:</code> or <code className="font-mono">title:</code> (like{' '}
+                  <code className="font-mono">-artist:nirvana</code>) to target just one.
+                </p>
+              )}
+              {parsed.exclusionsOverflow && (
+                <p className="mt-1 font-medium">Only the first {MAX_EXCLUSIONS} exclusions are used.</p>
+              )}
+              {artistsMode && exclusions.some(e => e.field === 'title') && (
+                <p className="mt-1 font-medium">In Artists only mode, title exclusions are ignored.</p>
+              )}
+            </div>
+          )}
 
           {/* Mode toggles */}
           <div className="mt-2 flex items-center gap-4 pl-1">
@@ -963,7 +1030,7 @@ export default function SearchPage() {
           </div>
         )}
 
-        {(hasQuery || hasFilters) && !hasResults && !error && (
+        {(hasQuery || hasFilters) && !hasResults && !error && !exclOnly && (
           <p className="text-center text-sm text-gray-400 mt-10">
             Press <kbd className="px-1.5 py-0.5 text-xs font-mono bg-gray-100 border border-gray-200 rounded">Enter</kbd>{' '}
             or click <strong className="font-medium text-gray-500">Search</strong> to find songs.

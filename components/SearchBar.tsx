@@ -59,7 +59,7 @@ export default function SearchBar({ value, onChange, onSubmit, onClear, loading 
         </button>
       </div>
       <p className="text-xs text-gray-400 mt-1.5 pl-1">
-        Exact (3:16), range (3:00 to 4:00), open-ended (&gt;10:00), wildcards (con*, *tion), title, artist. Combine freely.
+        Exact (3:16), range (3:00 to 4:00), open-ended (&gt;10:00), wildcards (con*, *tion), exclusions (-nirvana, -artist:nirvana), title, artist. Combine freely.
       </p>
     </div>
   );

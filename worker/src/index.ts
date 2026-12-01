@@ -1,9 +1,10 @@
 // Canonical parser shared with the Next app (single source of truth).
-import { parseQuery, exactDurationRange, sanitizeForFts } from '../../lib/queryParser';
+import { parseQuery, exactDurationRange, sanitizeForFts, type Exclusion } from '../../lib/queryParser';
 
 export interface Env {
   DB:                 D1Database;
   LASTFM_API_KEY:     string;
+  MB_CONTACT?:        string;   // optional: contact appended to the MusicBrainz User-Agent (worker secret)
   LISTENBRAINZ_TOKEN: string;   // required now — LB blocks unauthenticated popularity calls (401)
   RATE_LIMITER:       { limit: (opts: { key: string }) => Promise<{ success: boolean }> };
 }
@@ -15,7 +16,13 @@ const CORS_HEADERS = {
   'Content-Type': 'application/json',
 };
 
-const MB_USER_AGENT = 'HowLongIsThisSong/1.0 (nrctrivia@gmail.com)';
+// MusicBrainz asks API clients to identify themselves with a contact. The contact is NOT
+// hardcoded here: set it as a worker secret (`wrangler secret put MB_CONTACT`) and it's
+// appended to the User-Agent. Without it the request still identifies the app by name.
+const MB_APP_NAME = 'HowLongIsThisSong/1.0';
+function mbUserAgent(env: Env): string {
+  return env.MB_CONTACT ? `${MB_APP_NAME} (${env.MB_CONTACT})` : MB_APP_NAME;
+}
 
 function json(data: unknown, status = 200) {
   return new Response(JSON.stringify(data), { status, headers: CORS_HEADERS });
@@ -76,7 +83,7 @@ async function enrichGenreCron(env: Env): Promise<void> {
     try {
       const r = await fetch(
         `https://musicbrainz.org/ws/2/recording/${rows[i].mb_id}?inc=tags&fmt=json`,
-        { headers: { 'User-Agent': MB_USER_AGENT }, signal: AbortSignal.timeout(8000) },
+        { headers: { 'User-Agent': mbUserAgent(env) }, signal: AbortSignal.timeout(8000) },
       );
       if (r.ok) {
         const data = await r.json() as { tags?: Array<{ count: number; name: string }> };
@@ -95,6 +102,7 @@ async function enrichGenreCron(env: Env): Promise<void> {
 // ── Search filters ────────────────────────────────────────────────────────────
 
 interface Filters {
+  exclude?:        Exclusion[];   // "-word" exclusions from the main box (literal NOT LIKE, never FTS)
   titleContains?:  string;
   artistContains?: string;
   genre?:          string;
@@ -181,10 +189,23 @@ function findStemmedWord<T>(rows: T[], checks: { tokens: string[]; text: (row: T
   return null;
 }
 
-function buildFilterClauses(f: Filters, alias: string): { sql: string; params: unknown[] } {
+function buildFilterClauses(f: Filters, alias: string, artistsMode = false): { sql: string; params: unknown[] } {
   const p     = alias ? `${alias}.` : '';
   const conds: string[]  = [];
   const vals:  unknown[] = [];
+  // "-word" exclusions: literal, case-insensitive substring NOT LIKE (deliberately NOT FTS,
+  // so the porter stemmer can't make "-love" also hide "loving"). COALESCE keeps rows whose
+  // title/artist is NULL from being dropped (NULL NOT LIKE x is NULL, i.e. falsy). In
+  // Artists mode only artist names are filtered; title-scoped exclusions don't apply.
+  for (const ex of f.exclude ?? []) {
+    const pat  = `%${ex.term.replace(/[\\%_]/g, m => '\\' + m)}%`;
+    const cols = artistsMode ? (ex.field === 'title' ? [] : ['artist'])
+               : ex.field === 'any' ? ['title', 'artist'] : [ex.field];
+    for (const col of cols) {
+      conds.push(`COALESCE(${p}${col}, '') NOT LIKE ? ESCAPE '\\'`);
+      vals.push(pat);
+    }
+  }
   // Adds a LIKE clause, but SKIPS pure-wildcard/empty values (e.g. just "*") so a
   // meaningless filter never turns into "match the entire table".
   const likeOrSkip = (col: string, value: string) => {
@@ -723,6 +744,11 @@ export default {
     const grouped     = url.searchParams.get('group') === '1';
 
     const parsed = parseQuery(q);
+    // "-word" exclusions ride along with the filters (see buildFilterClauses). They are
+    // deliberately NOT part of hasFilters: a query that is ONLY exclusions has nothing
+    // positive to narrow on, so it must fall through to the empty-result guard below
+    // instead of scanning the whole catalog.
+    if (parsed.exclusions?.length) filters.exclude = parsed.exclusions;
 
     // Fold advanced Title/Artist text into the FTS query so they hit the fast text
     // index instead of a full-table LIKE scan (the cause of "Title: Corner" timing out).
@@ -773,7 +799,8 @@ export default {
     const wcArtDir = hasWc ? { sql: ` AND artist LIKE ? ESCAPE '\\'`,   params: [wcPat] as unknown[] } : { sql: '', params: [] as unknown[] };
 
     if (!hasKeywords && !hasWc && parsed.exactDuration == null && parsed.minDuration == null && parsed.maxDuration == null && !hasFilters) {
-      return json({ tracks: [], total: 0, page, perPage, hasMore: false });
+      // exclusionOnly lets a client explain WHY it's empty ("add a search term").
+      return json({ tracks: [], total: 0, page, perPage, hasMore: false, exclusionOnly: parsed.exclusions?.length ? true : undefined });
     }
 
     let minDuration: number | null = null;
@@ -796,8 +823,8 @@ export default {
     // ── Artists mode ──────────────────────────────────────────────────────────
     if (artistsMode) {
       try {
-        const fts = buildFilterClauses(filtersForLike, 't');
-        const dir = buildFilterClauses(filtersForLike, '');
+        const fts = buildFilterClauses(filtersForLike, 't', true);
+        const dir = buildFilterClauses(filtersForLike, '', true);
         // Route the artist keyword AND any advanced Title/Artist text through the FTS
         // index (instead of a full-table LIKE scan) so "Artists only" + a title/artist
         // filter stays fast. The main search box is treated as an artist search here.

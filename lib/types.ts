@@ -45,6 +45,8 @@ export interface SearchResult {
   // empirically against the actual result rows on the current page, see worker's
   // findStemmedWord(). Absent when stemming didn't affect this page of results.
   stemmedWord?: string;
+  // Worker echoes this when a query was ONLY "-word" exclusions (nothing to search for).
+  exclusionOnly?: boolean;
   parsed?: {
     keywords?: string;
     exactDuration?: number;

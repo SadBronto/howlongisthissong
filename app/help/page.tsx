@@ -5,7 +5,7 @@ export const metadata: Metadata = {
   title: 'Search guide · HowLongIsThisSong.com',
   description:
     'How to search HowLongIsThisSong.com: exact times, ranges, open-ended durations, ' +
-    'wildcards, whole-word matching, and every advanced filter (genre, BPM, year, length, and more).',
+    'wildcards, whole-word matching, excluding results (-word), and every advanced filter (genre, BPM, year, length, and more).',
   alternates: { canonical: '/help' },
 };
 
@@ -89,6 +89,39 @@ export default function HelpPage() {
             <Code>*</Code> (&ldquo;ends with&rdquo; / &ldquo;contains&rdquo;) have to read the whole
             library, so they can take a while, and the site will tell you it&rsquo;s still working.
           </p>
+        </Section>
+
+        <Section title="Excluding results">
+          <p className="text-sm text-gray-600 mb-3">
+            Put a <Code>-</Code> right before a word to <strong>hide</strong> anything containing it,
+            the same trick you may know from Google. Combine it with whatever else you&rsquo;re
+            searching for.
+          </p>
+          <Row ex="love -nirvana" desc="Songs with “love”, hiding anything with “nirvana” in the title or artist." />
+          <Row ex="love -artist:nirvana" desc="Hide only songs BY that artist (a title containing “nirvana” still shows)." />
+          <Row ex="love -title:live" desc="Hide songs with “live” in the title." />
+          <Row ex={'-"smells like"'} desc="Hide an exact phrase. Use quotes for more than one word." />
+          <Row ex="love -live -remix -demo" desc="Stack several (up to 5 per search)." />
+          <Row ex="3:30 -artist:beatles" desc="Works with times and ranges too." />
+          <Row ex="*tion -title:action" desc="And with wildcards." />
+          <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 mt-3">
+            <strong>Exclusions match exact letters, not whole words.</strong> <Code>-art</Code> also hides
+            &ldquo;Heart&rdquo; and &ldquo;Artist&rdquo;. They also don&rsquo;t match word forms:{' '}
+            <Code>-love</Code> won&rsquo;t hide &ldquo;Loving&rdquo;. Accented letters count as different
+            letters too (<Code>-beyonce</Code> won&rsquo;t hide &ldquo;Beyoncé&rdquo;).
+          </p>
+          <ul className="text-sm text-gray-600 mt-3 list-disc pl-5 space-y-1">
+            <li>
+              A search can&rsquo;t be <em>only</em> exclusions. You need at least one word, time,
+              wildcard, or advanced filter to search for. (<Code>-nirvana</Code> alone does nothing.)
+            </li>
+            <li>The <Code>-</Code> has to start the word: <Code>blink-182</Code> and <Code>3:00-4:00</Code> work as usual.</li>
+            <li>
+              In <strong>Artists only</strong> mode, exclusions apply to artist names (and
+              <Code>-title:</Code> is ignored).
+            </li>
+            <li>The search box shows a small note listing what&rsquo;s being hidden as you type.</li>
+          </ul>
         </Section>
 
         <Section title="Advanced search">
