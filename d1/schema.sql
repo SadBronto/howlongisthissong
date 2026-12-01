@@ -55,3 +55,19 @@ CREATE INDEX IF NOT EXISTS idx_duration   ON tracks(duration_ms);
 CREATE INDEX IF NOT EXISTS idx_isrc       ON tracks(isrc)       WHERE isrc       IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_mb_id      ON tracks(mb_id)      WHERE mb_id      IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_popularity ON tracks(popularity)  WHERE popularity IS NOT NULL;
+
+-- Error history (written by the worker's recordError(); read with `npm run errors`).
+-- No AUTOINCREMENT and no index on purpose: keeps each logged error to ~1 row written.
+-- Rows older than 30 days are pruned hourly by the cron.
+CREATE TABLE IF NOT EXISTS error_log (
+  id      INTEGER PRIMARY KEY,
+  ts      INTEGER NOT NULL,            -- unix ms
+  kind    TEXT    NOT NULL,            -- d1_overloaded | d1_timeout | d1_error | exception
+  route   TEXT,                        -- /search, /versions, cron:popularity, cron:genre
+  path    TEXT,                        -- fts | wildcard | duration | filters | artists (+grouped)
+  status  INTEGER,
+  ms      INTEGER,                     -- how long the request ran before failing
+  message TEXT,
+  query   TEXT,                        -- the search URL query string, truncated
+  count   INTEGER NOT NULL DEFAULT 1   -- >1 on "N more suppressed" rollup rows
+);

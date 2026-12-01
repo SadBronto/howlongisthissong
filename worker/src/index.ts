@@ -24,6 +24,100 @@ function mbUserAgent(env: Env): string {
   return env.MB_CONTACT ? `${MB_APP_NAME} (${env.MB_CONTACT})` : MB_APP_NAME;
 }
 
+// ── Error log ─────────────────────────────────────────────────────────────────
+// Failures are saved to the D1 `error_log` table (definition in d1/schema.sql) so there
+// is a history to look back on, and are ALSO console.error'd as one JSON line each
+// (Workers Logs, enabled in wrangler.toml). View them with `npm run errors`.
+//
+// Design notes:
+//  * D1 being overloaded is exactly when writing to D1 is most likely to fail too, so
+//    events wait in an in-memory queue and are retried by later requests, not dropped.
+//  * Rate-limited per error kind (ERR_PER_MIN rows/minute), so an error storm can never
+//    run up D1 write costs. Overflow is collapsed into one "N more suppressed" row.
+//  * If the table doesn't exist, logging switches itself off quietly for that isolate.
+//  * Nothing here may ever throw: logging a failure must not become a second failure.
+interface ErrEvent {
+  ts: number; kind: string; route: string; path: string | null;
+  status: number | null; ms: number | null; message: string; query: string | null; count: number;
+}
+const ERR_PER_MIN        = 8;    // max rows written per error kind per minute (per isolate)
+const ERR_QUEUE_MAX      = 60;   // events held in memory while D1 can't be written
+const ERR_RETENTION_DAYS = 30;
+const errQueue: ErrEvent[] = [];
+const errWindow = new Map<string, { start: number; n: number; dropped: number }>();
+let errLogDisabled = false;
+let errLastFlush   = 0;
+
+/** Bucket an error so the history can be summarised: overloaded / timeout / other D1 / code bug. */
+function classifyError(err: unknown): string {
+  const m = String((err as { message?: string })?.message ?? err);
+  if (/overloaded/i.test(m))                              return 'd1_overloaded';
+  if (/time(d)? ?out|exceeded|cancel+ed/i.test(m))        return 'd1_timeout';
+  if (/D1_|SQLITE|no such (table|column)/i.test(m))       return 'd1_error';
+  return 'exception';
+}
+
+function recordError(
+  env: Env, ctx: ExecutionContext,
+  e: { route: string; path?: string; status?: number; startedAt?: number; err: unknown; query?: string },
+): void {
+  try {
+    const now  = Date.now();
+    const kind = classifyError(e.err);
+    const ev: ErrEvent = {
+      ts: now, kind, route: e.route, path: e.path ?? null, status: e.status ?? null,
+      ms: e.startedAt != null ? now - e.startedAt : null,
+      message: String((e.err as { message?: string })?.message ?? e.err).slice(0, 300),
+      query: e.query ? e.query.slice(0, 300) : null, count: 1,
+    };
+    console.error('ERRLOG', JSON.stringify(ev));   // always: every event reaches Workers Logs
+    if (errLogDisabled) return;
+
+    const w = errWindow.get(kind);
+    if (!w || now - w.start >= 60_000) {
+      if (w && w.dropped > 0) {
+        errQueue.push({ ...ev, ts: w.start, status: null, ms: null, query: null, count: w.dropped,
+          message: `${w.dropped} more ${kind} errors were not saved individually (more than ${ERR_PER_MIN}/minute)` });
+      }
+      errWindow.set(kind, { start: now, n: 1, dropped: 0 });
+    } else if (w.n >= ERR_PER_MIN) {
+      w.dropped++;
+      return;
+    } else {
+      w.n++;
+    }
+    errQueue.push(ev);
+    while (errQueue.length > ERR_QUEUE_MAX) errQueue.shift();
+    ctx.waitUntil(flushErrorLog(env));
+  } catch { /* never let logging break a request */ }
+}
+
+async function flushErrorLog(env: Env): Promise<void> {
+  if (errLogDisabled || errQueue.length === 0) return;
+  const now = Date.now();
+  if (now - errLastFlush < 5_000) return;   // don't hammer an already-overloaded DB with retries
+  errLastFlush = now;
+  const batch = errQueue.splice(0, 20);
+  try {
+    await env.DB.batch(batch.map(e => env.DB.prepare(
+      'INSERT INTO error_log (ts, kind, route, path, status, ms, message, query, count) VALUES (?,?,?,?,?,?,?,?,?)',
+    ).bind(e.ts, e.kind, e.route, e.path, e.status, e.ms, e.message, e.query, e.count)));
+  } catch (err) {
+    if (/no such table/i.test(String((err as { message?: string })?.message ?? err))) { errLogDisabled = true; return; }
+    errQueue.unshift(...batch);                       // D1 busy: keep them, a later request retries
+    while (errQueue.length > ERR_QUEUE_MAX) errQueue.pop();
+  }
+}
+
+/** Hourly housekeeping (from the cron): drop entries older than the retention window. */
+async function pruneErrorLog(env: Env): Promise<void> {
+  if (errLogDisabled) return;
+  try {
+    await env.DB.prepare('DELETE FROM error_log WHERE ts < ?')
+      .bind(Date.now() - ERR_RETENTION_DAYS * 86_400_000).run();
+  } catch { /* best-effort */ }
+}
+
 function json(data: unknown, status = 200) {
   return new Response(JSON.stringify(data), { status, headers: CORS_HEADERS });
 }
@@ -309,7 +403,7 @@ function buildGroupedOrderByDirect(sort: string): string {
 function groupedDirectQuery(whereClause: string): string {
   const innerScore = `CASE WHEN popularity > 0 THEN popularity ELSE MIN(CAST(search_count * 10 AS INTEGER), 30) END`;
   return `
-    SELECT * FROM (
+    SELECT *, COUNT(*) OVER () AS _total FROM (
       SELECT *,
         ROW_NUMBER() OVER (PARTITION BY lower(title), lower(artist) ORDER BY ${HEADLINE_RANK_GROUPED}) AS _rn,
         COUNT(*) OVER (PARTITION BY lower(title), lower(artist)) AS version_count
@@ -559,6 +653,8 @@ export default {
 
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     if (request.method === 'OPTIONS') return new Response(null, { headers: CORS_HEADERS });
+    const startedAt = Date.now();                      // for the error log's "how long did it run"
+    if (errQueue.length) ctx.waitUntil(flushErrorLog(env));   // retry any events still waiting
 
     // Per-IP rate limit — generous cap (100/min); only scripted abuse trips it.
     const clientIp = request.headers.get('CF-Connecting-IP') ?? 'anon';
@@ -643,6 +739,7 @@ export default {
         return resp;
       } catch (err) {
         console.error('Versions error:', err);
+        recordError(env, ctx, { route: '/versions', status: 500, startedAt, err, query: url.search });
         return json({ error: 'Versions lookup failed' }, 500);
       }
     }
@@ -968,6 +1065,7 @@ export default {
         return cacheJson({ artists, total, totalCapped, page, perPage, hasMore, mode: 'artists', stemmedWord: stemmedWord ?? undefined });
       } catch (err) {
         console.error('Artists search error:', err);
+        recordError(env, ctx, { route: '/search', path: 'artists', status: 500, startedAt, err, query: url.search });
         return json({ error: 'Search failed' }, 500);
       }
     }
@@ -1015,7 +1113,7 @@ export default {
         // duration/filter-only searches (no wildcard): out of scope for this fix.
         if (grouped && hasWc) {
           dataStmt  = env.DB.prepare(`${groupedDirectQuery(wh)} ${buildGroupedOrderByDirect(sort)} LIMIT ${perPage + 1} OFFSET ${offset}`).bind(...ps);
-          countStmt = env.DB.prepare(`SELECT COUNT(*) as n FROM (SELECT 1 FROM tracks WHERE ${wh} GROUP BY lower(title), lower(artist) LIMIT 10001)`).bind(...ps);
+          countStmt = env.DB.prepare('SELECT NULL AS n'); // total comes from _total in the data rows: no second table scan
         } else {
           dataStmt  = env.DB.prepare(`SELECT ${DIRECT_COLS} FROM tracks WHERE ${wh} ${ob} LIMIT ${perPage + 1} OFFSET ${offset}`).bind(...ps);
           countStmt = env.DB.prepare(`SELECT COUNT(*) as n FROM (SELECT 1 FROM tracks WHERE ${wh} LIMIT 10001)`).bind(...ps);
@@ -1026,7 +1124,7 @@ export default {
         const ps = [...dir.params, ...wcDir.params];
         if (grouped && hasWc) {
           dataStmt  = env.DB.prepare(`${groupedDirectQuery(wh)} ${buildGroupedOrderByDirect(sort)} LIMIT ${perPage + 1} OFFSET ${offset}`).bind(...ps);
-          countStmt = env.DB.prepare(`SELECT COUNT(*) as n FROM (SELECT 1 FROM tracks WHERE ${wh} GROUP BY lower(title), lower(artist) LIMIT 10001)`).bind(...ps);
+          countStmt = env.DB.prepare('SELECT NULL AS n'); // total comes from _total in the data rows: no second table scan
         } else {
           dataStmt  = env.DB.prepare(`SELECT ${DIRECT_COLS} FROM tracks WHERE ${wh} ${ob} LIMIT ${perPage + 1} OFFSET ${offset}`).bind(...ps);
           countStmt = env.DB.prepare(`SELECT COUNT(*) as n FROM (SELECT 1 FROM tracks WHERE ${wh} LIMIT 10001)`).bind(...ps);
@@ -1041,7 +1139,8 @@ export default {
       const allRows     = (result.results ?? []) as TrackRow[];
       const hasMore     = allRows.length > perPage;
       const tracks      = allRows.slice(0, perPage);
-      const rawCount    = countResult?.n ?? (hasMore ? perPage + 1 : tracks.length);
+      const groupedTotal = (grouped && hasWc && !hasKeywords) ? (allRows[0] as unknown as { _total?: number } | undefined)?._total : undefined;
+      const rawCount    = groupedTotal ?? countResult?.n ?? (hasMore ? perPage + 1 : tracks.length);
       const totalCapped = rawCount > 10000;
       const total       = Math.min(rawCount, 10000);
 
@@ -1134,12 +1233,19 @@ export default {
 
     } catch (err) {
       console.error('Search error:', err);
+      // Which kind of search was running: tells us whether heavy full-scans are the culprit.
+      const searchPath = (hasKeywords ? 'fts' : hasWc ? 'wildcard' : hasDuration ? 'duration' : 'filters')
+        + (grouped && (hasKeywords || hasWc) ? '+grouped' : '');
+      recordError(env, ctx, { route: '/search', path: searchPath, status: 500, startedAt, err, query: url.search });
       return json({ error: 'Search failed' }, 500);
     }
   },
 
-  async scheduled(_event: ScheduledEvent, env: Env, ctx: ExecutionContext): Promise<void> {
-    ctx.waitUntil(enrichPopularityCron(env));
-    ctx.waitUntil(enrichGenreCron(env));   // MusicBrainz genre fill-in, serial & rate-safe
+  async scheduled(event: ScheduledEvent, env: Env, ctx: ExecutionContext): Promise<void> {
+    // A cron failure used to vanish silently; now it lands in the error log.
+    const logCron = (route: string) => (err: unknown) => recordError(env, ctx, { route, err });
+    ctx.waitUntil(enrichPopularityCron(env).catch(logCron('cron:popularity')));
+    ctx.waitUntil(enrichGenreCron(env).catch(logCron('cron:genre')));   // MusicBrainz genre fill-in, serial & rate-safe
+    if (new Date(event.scheduledTime).getUTCMinutes() === 7) ctx.waitUntil(pruneErrorLog(env));   // once an hour
   },
 };

@@ -8,6 +8,7 @@
     "start": "next start",
     "lint": "next lint",
     "test": "tsx --test lib/queryParser.test.ts",
+    "errors": "tsx scripts/error-report.ts",
     "import-d1": "tsx scripts/import-d1.ts",
     "delete-non-isrc": "tsx scripts/delete-non-isrc.ts",
     "enrich-d1": "tsx scripts/enrich-d1.ts",

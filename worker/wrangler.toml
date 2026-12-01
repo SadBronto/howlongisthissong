@@ -17,3 +17,8 @@ simple       = { limit = 100, period = 60 }
 
 [triggers]
 crons = ["* * * * *"]
+
+# Workers Logs: keeps the console output (including one "ERRLOG {json}" line per failure)
+# so errors can be looked back on in the Cloudflare dashboard under Workers > Logs.
+[observability]
+enabled = true
