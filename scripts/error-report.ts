@@ -5,8 +5,8 @@ const days = Math.max(1, Number(process.argv[2]) || 7);
 const since = Date.now() - days * 86_400_000;
 
 function q(sql: string): any[] {
-  const out = execFileSync('npx', ['wrangler', 'd1', 'execute', 'howlongisthissong', '--remote', '--json', '--command', sql],
-    { cwd: 'worker', encoding: 'utf8', shell: true, env: { ...process.env, CLOUDFLARE_API_TOKEN: '' } });
+  const out = execFileSync('npx', ['wrangler', 'd1', 'execute', 'howlongisthissong', '--remote', '--json', '--command', `"${sql}"`],
+    { cwd: 'worker', encoding: 'utf8', shell: true, env: (() => { const e = { ...process.env }; delete e.CLOUDFLARE_API_TOKEN; return e; })() });
   return JSON.parse(out.slice(out.indexOf('[')))[0].results ?? [];
 }
 

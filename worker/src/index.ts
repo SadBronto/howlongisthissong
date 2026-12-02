@@ -403,7 +403,7 @@ function buildGroupedOrderByDirect(sort: string): string {
 function groupedDirectQuery(whereClause: string): string {
   const innerScore = `CASE WHEN popularity > 0 THEN popularity ELSE MIN(CAST(search_count * 10 AS INTEGER), 30) END`;
   return `
-    SELECT *, COUNT(*) OVER () AS _total FROM (
+    SELECT *, COUNT(*) OVER () AS _total, SUM(version_count) OVER () AS _cand FROM (
       SELECT *,
         ROW_NUMBER() OVER (PARTITION BY lower(title), lower(artist) ORDER BY ${HEADLINE_RANK_GROUPED}) AS _rn,
         COUNT(*) OVER (PARTITION BY lower(title), lower(artist)) AS version_count
@@ -838,7 +838,10 @@ export default {
     const artistsMode = url.searchParams.get('mode') === 'artists';
     // Group versions of the same song (keyword searches only). Opt-in via group=1 so
     // the worker stays flat for clients that don't render the "N more versions" UI yet.
-    const grouped     = url.searchParams.get('group') === '1';
+    // deep=1: the user opted in to search the whole catalog. Grouping is switched off, which
+    // lets a wildcard search page through EVERY match (not just the top-popularity batch).
+    const deep        = url.searchParams.get('deep') === '1';
+    const grouped     = url.searchParams.get('group') === '1' && !deep;
 
     const parsed = parseQuery(q);
     // "-word" exclusions ride along with the filters (see buildFilterClauses). They are
@@ -1139,6 +1142,10 @@ export default {
       const allRows     = (result.results ?? []) as TrackRow[];
       const hasMore     = allRows.length > perPage;
       const tracks      = allRows.slice(0, perPage);
+      const firstRow     = allRows[0] as unknown as { _cand?: number } | undefined;
+      // The grouped wildcard search only looks at the 4,000 most popular matches; tell the page
+      // when that limit was actually reached so it can offer the whole-catalog option.
+      const limitedTo    = (grouped && hasWc && !hasKeywords && (firstRow?._cand ?? 0) >= 4000) ? 4000 : undefined;
       const groupedTotal = (grouped && hasWc && !hasKeywords) ? (allRows[0] as unknown as { _total?: number } | undefined)?._total : undefined;
       const rawCount    = groupedTotal ?? countResult?.n ?? (hasMore ? perPage + 1 : tracks.length);
       const totalCapped = rawCount > 10000;
@@ -1212,6 +1219,7 @@ export default {
         tracks,
         total,
         totalCapped,
+        limitedTo,
         page,
         perPage,
         hasMore,

@@ -139,6 +139,7 @@ export default function SearchPage() {
   const [advArtistLenMax,  setAdvArtistLenMax]  = useState('');
 
   const abortRef        = useRef<AbortController | null>(null);
+  const deepRef         = useRef(false);   // user opted in to searching the whole catalog (no grouping)
   const scrollToTopRef  = useRef(false);
 
   // ── Core fetch ─────────────────────────────────────────────────────────────
@@ -205,6 +206,7 @@ export default function SearchPage() {
       // Group same-song versions behind one headline + "N more versions" (keyword
       // searches only - the worker ignores group=1 for duration/filter-only and for
       // artists mode, so it's safe to always send outside artists mode).
+      else if (deepRef.current) params.set('deep',         '1');
       else                    params.set('group',          '1');
       params.set('page',     String(pg));
       params.set('per_page', String(pp));
@@ -233,6 +235,7 @@ export default function SearchPage() {
   const handleSubmit = useCallback(() => {
     const q = query.trim();
     if (!q && activeCount(filters) === 0) return;
+    deepRef.current = false;   // a fresh search goes back to the fast default
     setResults(null);
     setTolerance(0);
     setPage(1);
@@ -246,6 +249,7 @@ export default function SearchPage() {
     const f: Filters = { ...EMPTY_FILTERS, ...(ex.filters ?? {}) };
     setQuery(q);
     setFilters(f);
+    deepRef.current = false;
     setArtistsMode(false);   // examples are normal-mode searches
     setResults(null);
     setTolerance(0);
@@ -1041,6 +1045,29 @@ export default function SearchPage() {
           <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 mt-3">
             BPM values are algorithmically detected and may be imprecise.
           </p>
+        )}
+
+        {!loading && !error && results?.limitedTo && (
+          <div className="mt-3 rounded-lg border border-blue-200 bg-blue-50 px-4 py-3 text-sm text-blue-900">
+            <p className="leading-relaxed">
+              To keep searches fast, wildcard searches look at the{' '}
+              <span className="font-semibold">{results.limitedTo.toLocaleString()} most popular</span>{' '}
+              matching songs, which is what people are after almost every time. Looking for something
+              obscure? You can search our entire catalog instead. It takes longer, and versions of the
+              same song won&rsquo;t be grouped together.
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                deepRef.current = true;
+                setResults(null);
+                setPage(1);
+                doSearch(query.trim(), tolerance, filters, 1, perPage, sort, artistsMode);
+              }}
+              className="mt-2 text-sm font-medium px-3 py-1.5 rounded-lg bg-blue-600 text-white hover:bg-blue-700 transition-colors">
+              Search the whole catalog
+            </button>
+          </div>
         )}
 
         {!loading && !error && results?.stemmedWord && (

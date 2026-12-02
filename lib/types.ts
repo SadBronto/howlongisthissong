@@ -36,6 +36,7 @@ export interface SearchResult {
   artists?:     string[];  // populated when mode=artists
   mode?:        string;
   total:        number;
+  limitedTo?:   number;   // wildcard search only covered this many most-popular matches; offer the whole-catalog option
   totalCapped?: boolean;  // true if there are >10,000 matching results
   page:         number;
   perPage:      number;
